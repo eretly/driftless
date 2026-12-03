@@ -50,7 +50,6 @@ func ensurePeekedConn(c net.Conn) (*peekedConn, *bufio.Reader) {
 	return pc, br
 }
 
-
 type SNICertManager struct {
 	mu                    sync.RWMutex
 	certDir               string
@@ -1012,9 +1011,77 @@ func loadGatewayCert(certDir string) (*tls.Config, string, error) {
 }
 
 var (
-	agentTOFUMu   sync.Mutex
-	agentTOFUPins = make(map[string][]byte)
+	agentTOFUMu       sync.Mutex
+	agentTOFUPins     = make(map[string][]byte)
+	agentPinFirstSeen = make(map[string]string)
+	agentPinsLoaded   bool
+	// agentPinFile is where trust-on-first-use pins survive restarts. main() sets it in agent mode;
+	// it is empty (in-memory pins only) when the code is used as a library or under test.
+	agentPinFile   string
+	weakFPWarnOnce sync.Once
 )
+
+// minStrongFingerprintBytes is the shortest -fingerprint prefix that is not flagged as weak (128 bits).
+const minStrongFingerprintBytes = 16
+
+type agentPinRecord struct {
+	SHA256    string `json:"sha256"`
+	FirstSeen string `json:"first_seen"`
+}
+
+// loadAgentPinsLocked reads the pin file once. Caller must hold agentTOFUMu.
+func loadAgentPinsLocked() {
+	if agentPinsLoaded || agentPinFile == "" {
+		return
+	}
+	agentPinsLoaded = true
+	raw, err := os.ReadFile(agentPinFile)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("[agent] WARNING: cannot read gateway pin file %s: %v", agentPinFile, err)
+		}
+		return
+	}
+	var recs map[string]agentPinRecord
+	if err := json.Unmarshal(raw, &recs); err != nil {
+		log.Printf("[agent] WARNING: ignoring unreadable gateway pin file %s: %v", agentPinFile, err)
+		return
+	}
+	for gw, rec := range recs {
+		b, err := hex.DecodeString(rec.SHA256)
+		if err != nil || len(b) != sha256.Size {
+			continue
+		}
+		if _, exists := agentTOFUPins[gw]; !exists {
+			agentTOFUPins[gw] = b
+			agentPinFirstSeen[gw] = rec.FirstSeen
+		}
+	}
+}
+
+// saveAgentPinsLocked persists all pins atomically (0600). Failures are logged, never fatal.
+// Caller must hold agentTOFUMu.
+func saveAgentPinsLocked() {
+	if agentPinFile == "" {
+		return
+	}
+	recs := make(map[string]agentPinRecord, len(agentTOFUPins))
+	for gw, sum := range agentTOFUPins {
+		recs[gw] = agentPinRecord{SHA256: hex.EncodeToString(sum), FirstSeen: agentPinFirstSeen[gw]}
+	}
+	data, err := json.MarshalIndent(recs, "", "  ")
+	if err != nil {
+		log.Printf("[agent] WARNING: cannot encode gateway pins: %v", err)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(agentPinFile), 0o700); err != nil {
+		log.Printf("[agent] WARNING: cannot create directory for gateway pin file %s: %v", agentPinFile, err)
+		return
+	}
+	if err := writeFileAtomic0600(agentPinFile, append(data, '\n')); err != nil {
+		log.Printf("[agent] WARNING: cannot save gateway pin file %s: %v", agentPinFile, err)
+	}
+}
 
 func makeAgentTLS(fingerprint string) (*tls.Config, error) {
 	return makeAgentTLSForGateway(fingerprint, "default")
@@ -1030,6 +1097,12 @@ func makeAgentTLSForGateway(fingerprint, gatewayAddr string) (*tls.Config, error
 		decoded, err := hex.DecodeString(fpClean)
 		if err != nil || len(decoded) < 8 || len(decoded) > sha256.Size {
 			return nil, errors.New("invalid -fingerprint: expected 16..64 hex chars (SHA-256)")
+		}
+		if len(decoded) < minStrongFingerprintBytes {
+			weakFPWarnOnce.Do(func() {
+				log.Printf("[agent] WARNING: -fingerprint has only %d hex characters (%d bits) which is cheap to forge; "+
+					"use the full 64-character SHA-256 fingerprint printed by the gateway", len(decoded)*2, len(decoded)*8)
+			})
 		}
 		wantPrefixes = append(wantPrefixes, decoded)
 	}
@@ -1066,14 +1139,21 @@ func makeAgentTLSForGateway(fingerprint, gatewayAddr string) (*tls.Config, error
 			// Automatic Trust-On-First-Use (TOFU) certificate pinning per gateway address
 			agentTOFUMu.Lock()
 			defer agentTOFUMu.Unlock()
+			loadAgentPinsLocked()
 			pinned := agentTOFUPins[gwKey]
 			if len(pinned) == 0 {
 				agentTOFUPins[gwKey] = append([]byte(nil), sum[:]...)
+				agentPinFirstSeen[gwKey] = time.Now().UTC().Format(time.RFC3339)
+				saveAgentPinsLocked()
 				log.Printf("[agent] pinned gateway %s TLS certificate (sha256: %x)", gwKey, sum[:8])
 				return nil
 			}
 			if !hmac.Equal(sum[:], pinned) {
-				return fmt.Errorf("MITM alert: gateway %s certificate changed mid-session (got %x, pinned %x)", gwKey, sum[:8], pinned[:8])
+				msg := fmt.Sprintf("MITM alert: gateway %s certificate changed (got %x, pinned %x)", gwKey, sum[:8], pinned[:8])
+				if agentPinFile != "" {
+					msg += fmt.Sprintf("; if the gateway certificate was replaced on purpose, pass its new -fingerprint or remove the %q entry from %s", gwKey, agentPinFile)
+				}
+				return errors.New(msg)
 			}
 			return nil
 		},
@@ -1102,4 +1182,3 @@ func configureAgentMTLS(tlsConf *tls.Config, certFile, keyFile string) error {
 	tlsConf.Certificates = []tls.Certificate{cert}
 	return nil
 }
-

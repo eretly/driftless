@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -2145,22 +2146,27 @@ const (
 	UDPProbeRefused    UDPProbeStatus = "refused"
 )
 
+// probeKeyContext domain-separates the /probe credential from the tunnel token.
+const probeKeyContext = "driftless-probe-v1"
+
+// deriveProbeKey returns the credential a client presents to /probe: a one-way HMAC of the tunnel
+// token. /probe is served over plain HTTP, so the request can be observed on the wire. The tunnel
+// token also authenticates agents to the gateway and must therefore never be sent there; the derived
+// key only grants the (harmless) ability to probe the caller's own IP.
+func deriveProbeKey(token string) string {
+	h := hmac.New(sha256.New, []byte(token))
+	h.Write([]byte(probeKeyContext))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// extractProbeRequestToken reads the probe credential from request headers only. Query-string and
+// URL-userinfo credentials are deliberately not supported: they end up in access logs, proxy logs and
+// browser history.
 func extractProbeRequestToken(r *http.Request) string {
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		return strings.TrimSpace(auth[7:])
 	}
-	if hdr := strings.TrimSpace(r.Header.Get("X-Driftless-Token")); hdr != "" {
-		return hdr
-	}
-	if u := r.URL.User; u != nil {
-		if pass, ok := u.Password(); ok && pass != "" {
-			return pass
-		}
-		if u.Username() != "" {
-			return u.Username()
-		}
-	}
-	return strings.TrimSpace(r.URL.Query().Get("token"))
+	return strings.TrimSpace(r.Header.Get("X-Driftless-Token"))
 }
 
 func isForbiddenProbeTargetIP(targetIP, callerIP net.IP) (bool, string) {
@@ -2210,7 +2216,7 @@ func serveExternalProbeHTTP(w http.ResponseWriter, r *http.Request, allowedToken
 	reqToken := extractProbeRequestToken(r)
 	tokenMatched := false
 	for _, tok := range allowedTokens {
-		if tok != "" && subtle.ConstantTimeCompare([]byte(reqToken), []byte(tok)) == 1 {
+		if tok != "" && subtle.ConstantTimeCompare([]byte(reqToken), []byte(deriveProbeKey(tok))) == 1 {
 			tokenMatched = true
 		}
 	}
@@ -2371,10 +2377,10 @@ func isTimeoutError(err error) bool {
 }
 
 // probeUDPStatus sends a UDP probe packet and classifies the outcome into three states:
-// 1. UDPProbeConfirmed ("confirmed"): received a verified UDP reply (Driftless pong or application datagram).
-// 2. UDPProbeNoResponse ("no-response"): datagram sent without ICMP error, but read timed out (note: ordinary
-//    silent UDP services that require a protocol-specific handshake may not reply even when the port is open).
-// 3. UDPProbeRefused ("refused"): OS/ICMP explicitly rejected the packet (e.g. ECONNREFUSED / port closed).
+//  1. UDPProbeConfirmed ("confirmed"): received a verified UDP reply (Driftless pong or application datagram).
+//  2. UDPProbeNoResponse ("no-response"): datagram sent without ICMP error, but read timed out (note: ordinary
+//     silent UDP services that require a protocol-specific handshake may not reply even when the port is open).
+//  3. UDPProbeRefused ("refused"): OS/ICMP explicitly rejected the packet (e.g. ECONNREFUSED / port closed).
 func probeUDPStatus(targetAddr string, timeout time.Duration) (UDPProbeStatus, error) {
 	if timeout <= 0 {
 		timeout = 1200 * time.Millisecond
@@ -2447,7 +2453,8 @@ func queryExternalProbeEndpointDetailed(probeURL, proto, host string, port uint1
 	if tok := strings.TrimSpace(defaultProbeAuthToken); tok != "" && req.Header.Get("Authorization") == "" {
 		firstTok := parseTokensList(tok)
 		if len(firstTok) > 0 {
-			req.Header.Set("Authorization", "Bearer "+firstTok[0])
+			// Never put the tunnel token itself on the wire: /probe is plain HTTP.
+			req.Header.Set("Authorization", "Bearer "+deriveProbeKey(firstTok[0]))
 		}
 	}
 
@@ -3352,10 +3359,7 @@ func startStandaloneDirectRedirector(ctx context.Context, listenAddr, lanIP stri
 		targetURL := fmt.Sprintf("%s://%s:%d%s", scheme, targetHost, defaultPort, r.URL.RequestURI())
 		http.Redirect(w, r, targetURL, http.StatusTemporaryRedirect)
 	})
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+	srv := newHardenedHTTPServer("", mux)
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
@@ -3365,6 +3369,3 @@ func startStandaloneDirectRedirector(ctx context.Context, listenAddr, lanIP stri
 		_ = srv.Serve(l)
 	}()
 }
-
-
-

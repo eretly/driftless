@@ -30,4 +30,3 @@ func isLockOwnerProcessAlive(pid int) bool {
 func openControllingTerminal() (*os.File, error) {
 	return os.OpenFile("CONOUT$", os.O_WRONLY, 0)
 }
-

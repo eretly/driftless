@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -138,11 +139,10 @@ func (gw *Gateway) verifyAgentMAC(nonce, mac []byte, authPayload string) (bool, 
 	matchedSlot := 0
 	matchedTok := ""
 	for i, tok := range tokens {
+		// Only the channel-bound proof is accepted. The pre-1.5 HMAC(token, nonce) form was not bound to
+		// the gateway certificate or to the registration payload, so a man-in-the-middle could relay it.
 		expectedBound := computeClientAuthMAC(tok, nonce, gw.certSHA256, authPayload)
-		legacy := hmac.New(sha256.New, []byte(tok))
-		legacy.Write(nonce)
-		expectedLegacy := legacy.Sum(nil)
-		if hmac.Equal(mac, expectedBound) || hmac.Equal(mac, expectedLegacy) {
+		if hmac.Equal(mac, expectedBound) {
 			matched = true
 			if matchedSlot == 0 {
 				matchedSlot = i + 1
@@ -405,7 +405,7 @@ func runGateway(ctx context.Context, quicAddr, token, directHTTPAddr, vhostAddr,
 		return fmt.Errorf("create directory %s: %w", cmdDir, err)
 	}
 	connectCmdPath := cmdDir + "/client-connect.cmd"
-	connectCmdLine := fmt.Sprintf("./driftless client -quic %s:%s -token %s -fingerprint %s", pubIP, quicPort, primaryTok, fp[:16])
+	connectCmdLine := fmt.Sprintf("./driftless client -quic %s:%s -token %s -fingerprint %s", pubIP, quicPort, primaryTok, fp)
 	if err := writeFileAtomic0600(connectCmdPath, []byte(connectCmdLine+"\n")); err != nil {
 		log.Printf("[gateway] ERROR: failed to save client connect command file %s: %v", connectCmdPath, err)
 		return fmt.Errorf("save client connect command file %s: %w", connectCmdPath, err)
@@ -415,13 +415,13 @@ func runGateway(ctx context.Context, quicAddr, token, directHTTPAddr, vhostAddr,
 	if tcpMuxEnabled {
 		transportLabel = "QUIC+TCP-Mux"
 	}
-	log.Printf("[gateway] driftless %s listening on %s (%s, cert sha256: %s, auth=[token=valid, hidden, slots=%d])", versionString, quicAddr, transportLabel, fp[:16], len(tokList))
+	log.Printf("[gateway] driftless %s listening on %s (%s, cert sha256: %s, auth=[token=valid, hidden, slots=%d])", versionString, quicAddr, transportLabel, fp, len(tokList))
 	log.Printf("[gateway] ==========================================================")
 	if tryPrintInteractiveTerminalCommand(connectCmdLine) {
 		log.Printf("[gateway] Ready-to-copy command displayed on terminal (saved in %s; run './driftless show-token' anytime to view again)", connectCmdPath)
 	} else {
 		log.Printf("[gateway] Client connection command saved to %s (run './driftless show-token' to view)", connectCmdPath)
-		log.Printf("[gateway]   ./driftless client -quic %s:%s -token [token=valid,hidden] -fingerprint %s", pubIP, quicPort, fp[:16])
+		log.Printf("[gateway]   ./driftless client -quic %s:%s -token [token=valid,hidden] -fingerprint %s", pubIP, quicPort, fp)
 	}
 	log.Printf("[gateway] ==========================================================")
 
@@ -1363,6 +1363,72 @@ func (gw *Gateway) handleProbeHTTP(w http.ResponseWriter, r *http.Request) {
 	serveExternalProbeHTTP(w, r, tokens, agentIPs, true)
 }
 
+// directRedirectHandler serves the gateway's -direct redirector: LAN clients are sent straight to the
+// agent's LAN address. Clients outside the agent's LAN get 403 unless -direct-public is set, because the
+// redirect would reveal the agent's public IP.
+func (gw *Gateway) directRedirectHandler(defaultScheme string, defaultTargetPort uint16, sameLAN bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		nodeParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("node")))
+		gw.mu.RLock()
+		pubIP := gw.agentPubIP
+		lanIP := gw.agentLanIP
+		if nodeParam != "" {
+			if ag, ok := gw.agents[nodeParam]; ok && ag != nil {
+				pubIP = ag.pubIP
+				lanIP = ag.lanIP
+			}
+		}
+		gw.mu.RUnlock()
+
+		// Decide whether the caller is on the agent's LAN *before* revealing anything about the agent.
+		clientHost, _, _ := net.SplitHostPort(r.RemoteAddr)
+		clientIP := net.ParseIP(clientHost)
+		isLAN := clientIP != nil && clientIP.IsLoopback()
+		if !isLAN && lanIP != "" && clientHost == lanIP {
+			isLAN = true
+		}
+		if !isLAN && sameLAN && pubIP != "" && clientHost == pubIP {
+			isLAN = true
+		}
+		if !isLAN {
+			cIP, lIP := clientIP.To4(), net.ParseIP(lanIP).To4()
+			if cIP != nil && lIP != nil && cIP[0] == lIP[0] && cIP[1] == lIP[1] && cIP[2] == lIP[2] {
+				isLAN = true
+			}
+		}
+		// Outside the agent's LAN this redirect would hand the agent's public IP (and, via ?node=, the
+		// IPs of other agents) to anybody who can reach -direct. That is opt-in via -direct-public.
+		if !isLAN && !defaultDirectPublic {
+			http.Error(w, "forbidden: the direct redirector is only available from the agent's LAN", http.StatusForbidden)
+			return
+		}
+		if lanIP == "" {
+			http.Error(w, "agent offline", http.StatusServiceUnavailable)
+			return
+		}
+
+		portStr := r.URL.Query().Get("port")
+		targetPort := defaultTargetPort
+		if portStr != "" {
+			if p, err := strconv.Atoi(portStr); err == nil && p > 0 && p <= 65535 {
+				targetPort = uint16(p)
+			}
+		}
+
+		targetHost := pubIP
+		if isLAN {
+			targetHost = lanIP
+		}
+		if targetHost == "" {
+			http.Error(w, "target address unavailable", http.StatusServiceUnavailable)
+			return
+		}
+
+		target := fmt.Sprintf("%s://%s:%d%s", defaultScheme, targetHost, targetPort, r.URL.Path)
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+	}
+}
+
 func (gw *Gateway) startDirectRedirector(ctx context.Context, listenAddr string, mappings []PortMapping, sameLAN bool) {
 	defaultTargetPort := uint16(8096)
 	defaultScheme := "http"
@@ -1378,59 +1444,25 @@ func (gw *Gateway) startDirectRedirector(ctx context.Context, listenAddr string,
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/probe", gw.handleProbeHTTP)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		nodeParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("node")))
-		gw.mu.RLock()
-		pubIP := gw.agentPubIP
-		lanIP := gw.agentLanIP
-		if nodeParam != "" {
-			if ag, ok := gw.agents[nodeParam]; ok && ag != nil {
-				pubIP = ag.pubIP
-				lanIP = ag.lanIP
-			}
-		}
-		gw.mu.RUnlock()
-		if lanIP == "" {
-			http.Error(w, "agent offline", http.StatusServiceUnavailable)
-			return
-		}
+	mux.HandleFunc("/", gw.directRedirectHandler(defaultScheme, defaultTargetPort, sameLAN))
 
-		portStr := r.URL.Query().Get("port")
-		targetPort := defaultTargetPort
-		if portStr != "" {
-			if p, err := strconv.Atoi(portStr); err == nil && p > 0 && p <= 65535 {
-				targetPort = uint16(p)
-			}
-		}
-
-		clientHost, _, _ := net.SplitHostPort(r.RemoteAddr)
-		targetHost := pubIP
-		isLAN := clientHost == "127.0.0.1" || clientHost == lanIP || (sameLAN && clientHost == pubIP)
-		if !isLAN {
-			cIP, lIP := net.ParseIP(clientHost).To4(), net.ParseIP(lanIP).To4()
-			if cIP != nil && lIP != nil && cIP[0] == lIP[0] && cIP[1] == lIP[1] && cIP[2] == lIP[2] {
-				isLAN = true
-			}
-		}
-		if isLAN {
-			targetHost = lanIP
-		}
-		if targetHost == "" {
-			http.Error(w, "target address unavailable", http.StatusServiceUnavailable)
-			return
-		}
-
-		target := fmt.Sprintf("%s://%s:%d%s", defaultScheme, targetHost, targetPort, r.URL.Path)
-		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
-	})
-
-	srv := &http.Server{Addr: listenAddr, Handler: mux}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Printf("[gateway] ERROR: cannot start the direct redirector / external probe on %s: %v (use -direct \"\" to disable it or pick another address)", listenAddr, err)
+		return
+	}
+	srv := newHardenedHTTPServer(listenAddr, mux)
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	log.Printf("[gateway] direct LAN/WAN redirector & external reachability probe active on %s", listenAddr)
-	_ = srv.ListenAndServe()
+	log.Printf("[gateway] direct LAN redirector & external reachability probe active on %s", listenAddr)
+	if defaultDirectPublic {
+		log.Printf("[gateway] WARNING: -direct-public is on: anyone who can reach %s can learn the agent's public IP", listenAddr)
+	}
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("[gateway] direct redirector on %s stopped: %v", listenAddr, err)
+	}
 }
 
 func (gw *Gateway) listenPublicPort(ctx context.Context, m PortMapping) error {

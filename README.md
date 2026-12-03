@@ -169,7 +169,7 @@ Driftless separates reachability into three distinct checks:
 **Why local hairpin checks are not enough:** Dialing your own public IP from inside the same LAN (NAT hairpinning) often succeeds on the local router even when the ISP blocks inbound connections from the internet. Therefore:
 - Without `-probe-url`, Driftless **never** claims a port is reachable from the internet based on a local dial; it reports `unverified-from-internet` (`не удалось проверить извне`).
 - Every Driftless Gateway (`driftless server`) exposes a protected external probe endpoint on its `-direct` HTTP port (`http://VPS_IP:8888/probe`):
-  - **Security & SSRF Protection:** `/probe` requires a valid Gateway token (`-token` / `Authorization: Bearer` / `?token=...`) or an authenticated Agent session, blocks all private/link-local/CGNAT addresses, and only checks the caller's own public IP (or registered Agent IP) so it can never be abused to scan third-party hosts.
+  - **Security & SSRF Protection:** `/probe` requires a *probe key* derived from the Gateway token (`HMAC-SHA256(token, "driftless-probe-v1")`; `driftless check -token ...` computes and sends it for you, as `Authorization: Bearer <key>` or `X-Driftless-Token: <key>`) or an authenticated Agent session. The tunnel token itself is never sent to `/probe` (it is plain HTTP and the same token authenticates Agents), and credentials in the query string (`?token=`) or URL are **not** accepted. `/probe` blocks all private/link-local/CGNAT addresses and only checks the caller's own public IP (or registered Agent IP) so it can never be abused to scan third-party hosts.
   - **UDP 3-State Classification:** distinguishes between a confirmed UDP reply (`verified-from-internet`), a closed UDP port (`unreachable-from-internet` on ICMP Port Unreachable / `connection refused`), and an ordinary silent UDP service that ignores generic probes (`unconfirmed-udp` / `open|silent`), since absence of a reply from a protocol-specific UDP service does not mean the port is closed.
 ```bash
 # Local + router check (reports external_status as unverified-from-internet)
@@ -183,6 +183,17 @@ Driftless separates reachability into three distinct checks:
 - **CGNAT / Double NAT (`100.64.0.0/10`):** Standalone mode cannot receive direct inbound connections from the internet when your ISP places your router behind CGNAT or Double NAT. Use `driftless server` on a VPS + `driftless client` on your Home PC.
 - **IPv4 vs IPv6:** Automatic STUN public IP detection, UPnP IGD / NAT-PMP / PCP router port mapping, and `sslip.io` auto-hostnames operate over **IPv4**. In IPv6-only networks without IPv4, use VPS Gateway + Agent mode or explicit IPv6 bindings.
 - **Disabled Router UPnP / ISP Port Blocking:** If UPnP/NAT-PMP/PCP is disabled in router firmware, forward the ports manually on the router or use VPS Gateway mode.
+
+### 5a. Security Notes
+- **The tunnel token is one shared secret for every Agent.** Anyone who holds it can register as any `-id` and replace that node (the previous connection is dropped), so the "node ID conflict" protection guards against mistakes, not against a compromised Agent. Treat the token as full trust and rotate it with `-token new,old` if it may have leaked.
+- **Gateway certificate pinning.** Pass `-fingerprint` (full 64 hex chars) to pin the gateway strictly. Without it the first certificate seen is trusted and remembered in `<cert-dir>/known-gateways.json` (mode `0600`) across restarts. If you intentionally replaced the gateway certificate the agent refuses to connect and tells you which entry to delete (or which new `-fingerprint` to pass). Even a forged certificate cannot authenticate, because the HMAC proof is bound to the gateway certificate and needs the token.
+- **Do not expose the redirector more than you need.** `-direct` serves `/probe` and a LAN redirector over plain HTTP. Bind it to a private address or pass `-direct ""` if you do not use them. Do not enable `-direct-public` unless you are fine with publishing the agent's public IP.
+
+### 5b. Upgrade Notes (behaviour changes)
+- Gateways now accept only the channel-bound authentication proof; Agents older than the one that introduced it can no longer connect. Upgrade Agents together with the Gateway.
+- `driftless check -probe-url` now sends a derived probe key instead of the token. A new client against an old Gateway (or the reverse) gets `401` from `/probe`; upgrade both sides. `?token=` is no longer accepted.
+- The `-direct` redirector now answers `403` to clients outside the agent's LAN (previously it redirected them to the agent's public IP). Use `-direct-public` to restore the old behaviour.
+- The gateway prints the full 64-character fingerprint in the ready-to-copy client command.
 
 ---
 
@@ -217,10 +228,11 @@ Driftless separates reachability into three distinct checks:
 | `-vps2` | `""` | Second backup VPS Gateway address for automatic failover (e.g. `BACKUP_VPS_IP:4242`) |
 | `-id` / `-node` | `""` (`default`) | Unique computer/node ID when connecting multiple Home PCs to one VPS (`pc1`, `pc2`, `pc3`) |
 | `-transport` | `"auto"` | Tunnel transport protocol: `auto` (QUIC with automatic TCP-Mux fallback), `quic`, or `tcp` |
-| `-token` | `""` (auto on VPS) | Shared secret tunnel password or comma-separated token rotation list (`new_tok,old_tok`) |
+| `-token` | `""` (auto on VPS) | Shared secret tunnel password or comma-separated token rotation list (`new_tok,old_tok`). Use at least 16 random characters (shorter ones only log a warning); prefer `-token-file` / `DRIFTLESS_TOKEN` so the secret stays out of `ps` and shell history |
 | `-token-file` | `""` | Path to file containing shared secret tunnel password |
-| `-fingerprint` | `""` (auto-TOFU) | Gateway TLS certificate SHA-256 fingerprint for strict pinning |
-| `-direct` | `":8888"` | Direct LAN/Wi-Fi HTTP redirector and `/probe` listen address (`""` to disable) |
+| `-fingerprint` | `""` (auto-TOFU) | Gateway TLS certificate SHA-256 fingerprint for strict pinning. Use the full 64 hex characters the gateway prints (prefixes of 16-31 chars still work but log a warning). Without it the first certificate seen is pinned in `<cert-dir>/known-gateways.json` |
+| `-direct` | `":8888"` | Gateway HTTP listen address for the LAN redirector and `/probe` (`""` to disable). Clients outside the agent's LAN get `403` from the redirector unless `-direct-public` is set |
+| `-direct-public` | `false` | Let the `-direct` redirector send clients **outside** the agent's LAN to the agent's public IP. Off by default because it reveals that IP to anyone who can reach `-direct` |
 | `-probe-url` | `""` | External probe URL (e.g. `http://VPS_IP:8888/probe`) for independent internet TCP/UDP reachability verification |
 | `-same-lan` | `true` | Redirect clients sharing the same WAN IP directly to the Agent's LAN IP |
 | `-host` | `"127.0.0.1"` | Local target host IP on Home PC (`agent` / `standalone`) |
@@ -240,7 +252,7 @@ Driftless separates reachability into three distinct checks:
 | `-session-ttl` | `90s` | How long to hold frozen TCP/UDP sessions in RAM during a WAN IP outage |
 | `-quic-idle-timeout` | `8s` | QUIC / TCP-Mux idle timeout before triggering reconnect |
 | `-quic-keepalive` | `2s` | QUIC / TCP-Mux heartbeat keepalive interval |
-| `-cert-dir` | `""` (`.driftless-certs`) | Directory to persist generated TLS certificates, CA, and tokens |
+| `-cert-dir` | `""` (`.driftless-certs`) | Directory to persist generated TLS certificates, CA, tokens, and the agent's trusted-gateway pins (`known-gateways.json`) |
 | `-client-ca` | `""` | CA PEM file on VPS to enforce mutual TLS (mTLS) client certificates from Agents |
 | `-client-cert` | `""` | Client mTLS certificate PEM file on Home PC Agent |
 | `-client-key` | `""` | Client mTLS private key PEM file on Home PC Agent |
@@ -409,7 +421,7 @@ Driftless separates reachability into three distinct checks:
 **Почему локальное подключение к своему публичному IP не считается доказательством:** подключение из домашней сети к собственному внешнему IP (NAT hairpinning) часто проходит внутри домашнего роутера даже тогда, когда провайдер блокирует входящие соединения из интернета. Поэтому:
 - Без внешнего probe-сервера Driftless **не выдаёт** локальную проверку за интернет-доступность и честно возвращает статус `unverified-from-internet` (`не удалось проверить извне`).
 - Для реальной внешней проверки TCP и UDP укажите `-probe-url http://IP_ВАШЕГО_ВПС:8888/probe -token ВАШ_ТОКЕН` (эндпоинт `/probe` встроен в каждый `driftless server` на порту `-direct`):
-  - **Защита `/probe` от сканирования и SSRF:** на Gateway эндпоинт `/probe` требует токен (`-token`, заголовок `Authorization: Bearer` или `?token=...`) либо активную сессию авторизованного агента, жестко блокирует локальные/частные/CGNAT-сети и разрешает проверять только собственный внешний IP вызывающего клиента (или зарегистрированного агента), исключая использование ВПС для сканирования чужих адресов.
+  - **Защита `/probe` от сканирования и SSRF:** на Gateway эндпоинт `/probe` требует *ключ пробы*, выведенный из токена (`HMAC-SHA256(токен, "driftless-probe-v1")`; `driftless check -token ...` считает и отправляет его сам в заголовке `Authorization: Bearer <ключ>` или `X-Driftless-Token: <ключ>`) либо активную сессию авторизованного агента. Сам токен туннеля на `/probe` никогда не отправляется (это обычный HTTP, а тот же токен авторизует агентов), а передача в строке запроса (`?token=`) или в URL **не поддерживается**. `/probe` жёстко блокирует локальные/частные/CGNAT-сети и разрешает проверять только собственный внешний IP вызывающего клиента (или зарегистрированного агента), исключая использование ВПС для сканирования чужих адресов.
   - **Трёхстадийная оценка UDP (`confirmed` / `open|silent` / `closed`):** если UDP-сервис отвечает на пробник (или работает через UDP-прокси Driftless), возвращается `verified-from-internet`; если ОС явно вернула `connection refused` (ICMP Port Unreachable), возвращается `closed` / `unreachable-from-internet`; если обычный UDP-сервис ждёт специфичный пакет протокола и молча игнорирует неизвестные датаграммы, выводится честный статус `open|silent` / `unconfirmed-udp` (отсутствие ответа по UDP само по себе не означает, что порт закрыт).
 ```bash
 # Проверка локального сервиса, CGNAT и правил роутера (внешний статус: не удалось проверить извне)
@@ -457,10 +469,11 @@ Driftless separates reachability into three distinct checks:
 | `-vps2` | `""` | Адрес второго резервного ВПС для автоматического переключения (`IP_ВТОРОГО_ВПС:4242`) |
 | `-id` / `-node` | `""` (`default`) | Имя домашнего ПК при подключении нескольких компьютеров к одному ВПС (`pc1`, `pc2`, `pc3`) |
 | `-transport` | `"auto"` | Протокол туннеля: `auto` (QUIC с автопереключением на TCP-Mux), `quic` или `tcp` |
-| `-token` | `""` (авто на ВПС) | Общий секретный пароль между ВПС и ПК (или список ротации через запятую `новый,старый`) |
+| `-token` | `""` (авто на ВПС) | Общий секретный пароль между ВПС и ПК (или список ротации через запятую `новый,старый`). Берите не меньше 16 случайных символов (более короткий лишь выводит предупреждение); лучше `-token-file` / `DRIFTLESS_TOKEN`, чтобы секрет не попадал в `ps` и историю shell |
 | `-token-file` | `""` | Путь к файлу с секретным паролем туннеля |
-| `-fingerprint` | `""` (авто-TOFU) | SHA-256 отпечаток сертификата ВПС для жёсткой привязки (Pinning) |
-| `-direct` | `":8888"` | Порт прямого LAN-редиректа и внешнего проверочного эндпоинта `/probe` (`""` чтобы отключить) |
+| `-fingerprint` | `""` (авто-TOFU) | SHA-256 отпечаток сертификата ВПС для жёсткой привязки (Pinning). Указывайте полные 64 hex-символа, которые печатает шлюз (префиксы 16-31 символов работают, но дают предупреждение). Без флага первый увиденный сертификат запоминается в `<cert-dir>/known-gateways.json` |
+| `-direct` | `":8888"` | Адрес HTTP на шлюзе для LAN-редиректа и эндпоинта `/probe` (`""` чтобы отключить). Клиентам вне LAN агента редирект отвечает `403`, если не включён `-direct-public` |
+| `-direct-public` | `false` | Разрешить редиректу `-direct` отправлять клиентов **вне** LAN агента на публичный IP агента. По умолчанию выключено: этот IP иначе виден любому, кто достучится до `-direct` |
 | `-probe-url` | `""` | URL независимого внешнего узла (например `http://IP_ВПС:8888/probe`) для проверки TCP/UDP доступности извне |
 | `-same-lan` | `true` | Автоматически перенаправлять клиентов из одной домашней сети напрямую на локальный IP ПК |
 | `-host` | `"127.0.0.1"` | Локальный IP целевых сервисов на домашнем ПК |
@@ -480,7 +493,7 @@ Driftless separates reachability into three distinct checks:
 | `-session-ttl` | `90s` | Время удержания «замороженных» TCP/UDP соединений в RAM во время смены IP |
 | `-quic-idle-timeout` | `8s` | Таймаут простоя туннеля до переподключения |
 | `-quic-keepalive` | `2s` | Интервал проверки активности туннеля (Keepalive) |
-| `-cert-dir` | `""` (`.driftless-certs`) | Папка для хранения сертификатов, ключей и токена |
+| `-cert-dir` | `""` (`.driftless-certs`) | Папка для хранения сертификатов, ключей, токена и запомненных агентом шлюзов (`known-gateways.json`) |
 | `-client-ca` | `""` | Файл корневого сертификата CA на ВПС для включения двустороннего mTLS |
 | `-client-cert` | `""` | Клиентский сертификат mTLS на домашнем ПК |
 | `-client-key` | `""` | Закрытый ключ клиентского сертификата mTLS на домашнем ПК |

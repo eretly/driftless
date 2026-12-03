@@ -22,4 +22,3 @@ func isLockOwnerProcessAlive(pid int) bool {
 func openControllingTerminal() (*os.File, error) {
 	return os.OpenFile("/dev/tty", os.O_WRONLY, 0)
 }
-

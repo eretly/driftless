@@ -2894,8 +2894,13 @@ func TestProductionStopRestartPersistenceAndReachabilityCheck(t *testing.T) {
 		t.Fatalf("expected unauthenticated Gateway /probe request to return 401 Unauthorized, got HTTP %d", unauthResp.StatusCode)
 	}
 
-	// Gateway /gw-probe with valid token and caller-owned IP succeeds
-	authResp, err := httpClient.Get(fmt.Sprintf("%s?proto=tcp&host=127.0.0.1&port=%d&token=gw-probe-secret-token", gwProbeURL, openPort))
+	// Gateway /gw-probe with the derived probe key (never the raw tunnel token) and caller-owned IP succeeds
+	authReq, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s?proto=tcp&host=127.0.0.1&port=%d", gwProbeURL, openPort), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authReq.Header.Set("Authorization", "Bearer "+deriveProbeKey("gw-probe-secret-token"))
+	authResp, err := httpClient.Do(authReq)
 	if err != nil {
 		t.Fatalf("authenticated gw-probe request failed: %v", err)
 	}
@@ -3636,5 +3641,3 @@ func TestV158RouterStaleOverwriteLoopbackSTUNAndBlockedUDPFallback(t *testing.T)
 		t.Fatalf("expected UDP over tcp-mux fallback to return 'UDP-FALLBACK-OK:PING-UDP', got %q (err=%v)", string(ubuf[:un]), err)
 	}
 }
-
-

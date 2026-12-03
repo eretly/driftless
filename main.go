@@ -64,10 +64,10 @@ var (
 	metricUDPDroppedTotal     atomic.Uint64
 	metricActiveTransportName atomic.Value
 
-	defaultTransportMode = "auto"
-	defaultClientCAFile  string
-	defaultClientCert    string
-	defaultClientKey     string
+	defaultTransportMode    = "auto"
+	defaultClientCAFile     string
+	defaultClientCert       string
+	defaultClientKey        string
 	defaultAgentNodeID      string
 	defaultAgentMappings    []PortMapping
 	defaultAgentVHosts      []VHostRoute
@@ -75,6 +75,7 @@ var (
 	defaultExternalProbeURL string
 	defaultProbeAuthToken   string
 	defaultCertDir          string
+	defaultDirectPublic     bool // -direct-public: let the gateway redirector send non-LAN clients to the agent's public IP
 	defaultGatewayDDNS      DDNSConfig
 	lastAgentAuthConflict   atomic.Value
 
@@ -151,15 +152,36 @@ func startMetricsServer(ctx context.Context, listenAddr string) {
 			"udp_dropped_packets":  metricUDPDroppedTotal.Load(),
 		})
 	})
-	srv := &http.Server{Addr: listenAddr, Handler: mux}
+	ln, lnErr := net.Listen("tcp", listenAddr)
+	if lnErr != nil {
+		log.Printf("[metrics] ERROR: cannot listen on %s: %v (observability endpoints disabled)", listenAddr, lnErr)
+		return
+	}
+	srv := newHardenedHTTPServer(listenAddr, mux)
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
 	log.Printf("[metrics] observability server active on http://%s/metrics and /status", listenAddr)
 	go func() {
-		_ = srv.ListenAndServe()
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[metrics] server stopped: %v", err)
+		}
 	}()
+}
+
+// newHardenedHTTPServer returns an http.Server with conservative timeouts so slow or idle clients
+// cannot pin goroutines and file descriptors on internet-facing listeners (slowloris).
+func newHardenedHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
 }
 
 func joinHostPortUint16(host string, port uint16) string {
@@ -594,10 +616,27 @@ func loadOrGenerateToken(isServer bool, tokenFlag, tokenFile string) (string, er
 	return loadOrGenerateTokenInDir(isServer, tokenFlag, tokenFile, defaultCertDir)
 }
 
+// minRecommendedTokenLen is the shortest user-supplied tunnel token that is not flagged as weak.
+// Auto-generated tokens are 32 hex chars (128 bits).
+const minRecommendedTokenLen = 16
+
+// warnIfWeakToken logs a warning (never the token itself) for every user-supplied token shorter than
+// minRecommendedTokenLen. It does not reject them so existing deployments keep starting.
+func warnIfWeakToken(tokenList, source string) {
+	for i, t := range parseTokensList(tokenList) {
+		if len(t) < minRecommendedTokenLen {
+			log.Printf("[security] WARNING: token #%d from %s is only %d characters; use at least %d random characters "+
+				"(omit -token on the server to auto-generate a 128-bit one). A short token can be recovered offline from a captured handshake.",
+				i+1, source, len(t), minRecommendedTokenLen)
+		}
+	}
+}
+
 func loadOrGenerateTokenInDir(isServer bool, tokenFlag, tokenFile, certDir string) (string, error) {
 	if tokenFlag != "" {
 		tok := strings.TrimSpace(tokenFlag)
 		registerSecretForLogRedaction(tok)
+		warnIfWeakToken(tok, "-token")
 		return tok, nil
 	}
 	if tokenFile != "" {
@@ -607,11 +646,13 @@ func loadOrGenerateTokenInDir(isServer bool, tokenFlag, tokenFile, certDir strin
 		}
 		tok := strings.TrimSpace(string(b))
 		registerSecretForLogRedaction(tok)
+		warnIfWeakToken(tok, "-token-file")
 		return tok, nil
 	}
 	if tok := os.Getenv("DRIFTLESS_TOKEN"); tok != "" {
 		trimmed := strings.TrimSpace(tok)
 		registerSecretForLogRedaction(trimmed)
+		warnIfWeakToken(trimmed, "DRIFTLESS_TOKEN")
 		return trimmed, nil
 	}
 	if isServer {
@@ -747,7 +788,8 @@ func main() {
 	vhostAddr := flag.String("vhost-addr", "", "optional HTTP/HTTPS Host router listen address (e.g. :80)")
 	vhosts := flag.String("vhosts", "", "comma-separated domain:LOCAL_PORT or domain:NODE_ID:LOCAL_PORT mappings (e.g. media.example.com:pc1:8096,site.example.com:pc2:3000)")
 	vhostSingular := flag.String("vhost", "", "alias for -vhosts")
-	direct := flag.String("direct", ":8888", "direct LAN/WAN HTTP redirector listen address (empty to disable)")
+	direct := flag.String("direct", ":8888", "gateway HTTP listen address for the LAN redirector and the /probe endpoint (empty to disable)")
+	directPublic := flag.Bool("direct-public", false, "let the -direct redirector send clients OUTSIDE the agent's LAN to the agent's public IP (reveals that IP to anyone who can reach -direct)")
 	host := flag.String("host", "127.0.0.1", "local target host on agent/standalone")
 	maxBuf := flag.Int64("max-buf", 16*1024*1024, "max per-session ring buffer in bytes (default 16 MiB)")
 	maxMem := flag.Int64("max-mem", 256*1024*1024, "max global buffered bytes across all sessions (default 256 MiB)")
@@ -825,6 +867,7 @@ func main() {
 		}
 	}
 	defaultCertDir = strings.TrimSpace(*certDir)
+	defaultDirectPublic = *directPublic
 	defaultExternalProbeURL = strings.TrimSpace(*probeURL)
 	defaultProbeAuthToken = strings.TrimSpace(*tokenFlag)
 	if defaultProbeAuthToken == "" && strings.TrimSpace(*tokenFile) != "" {
@@ -991,6 +1034,8 @@ func main() {
 		}
 		defaultAgentMappings = agentMappings
 		defaultAgentVHosts = agentVHosts
+		// Persist trust-on-first-use gateway pins next to the other driftless state (see tls_acme.go).
+		agentPinFile = filepath.Join(resolveTokenCertDir(defaultCertDir), "known-gateways.json")
 		if err := runAgentWithServices(ctx, defaultAgentNodeID, *quicAddr, *host, token, *lanIP, *fingerprint, agentMappings, agentVHosts, *maxBuf, *maxMem, *quicIdle, *quicKeepalive, *sessionTTL, portsAllow); err != nil {
 			log.Fatalf("[agent] %v", err)
 		}
